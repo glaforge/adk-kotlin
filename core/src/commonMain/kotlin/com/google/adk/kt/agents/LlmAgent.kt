@@ -63,6 +63,7 @@ import com.google.adk.kt.workflow.NodeInfo
 import com.google.adk.kt.workflow.NodeInterruptedException
 import com.google.adk.kt.workflow.WorkflowConfigurationException
 import com.google.adk.kt.workflow.isValidNodeName
+import com.google.adk.kt.workflow.unsupportedLiveTaskDelegation
 import kotlin.jvm.JvmStatic
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
@@ -218,6 +219,9 @@ class LlmAgent(
       }
     }
   }
+
+  /** Whether this agent delegates to task sub-agents, which a live task cannot do yet. */
+  internal val delegatesToTasks: Boolean = this.tools.any { it is TaskAgentTool }
 
   /** Always true, so a resumed agent node shows its model the answers to its long-running calls. */
   @ExperimentalWorkflowApi
@@ -415,6 +419,10 @@ class LlmAgent(
    * carries it.
    */
   private fun runInTaskMode(context: Context, nodeInput: Any?): Flow<Any?> {
+    // A task started by runNode escapes the check a live run makes of its graph before connecting.
+    if (delegatesToTasks && context.invocationContext.liveRun != null) {
+      return flow { throw unsupportedLiveTaskDelegation(name) }
+    }
     val agentContext = agentContext(context, AgentMode.TASK)
     val taskContext =
       agentContext.copy(
