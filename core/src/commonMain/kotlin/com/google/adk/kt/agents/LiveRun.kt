@@ -14,19 +14,33 @@
  * limitations under the License.
  */
 
+@file:OptIn(ExperimentalLiveApi::class, ExperimentalAtomicApi::class)
+
 package com.google.adk.kt.agents
 
+import com.google.adk.kt.annotations.ExperimentalLiveApi
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.sessions.SessionService
 import com.google.errorprone.annotations.CanIgnoreReturnValue
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.jvm.JvmSynthetic
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** Whether this event carries audio, video or image inline rather than as an artifact reference. */
+@JvmSynthetic
+internal fun Event.hasInlineMedia(): Boolean =
+  content?.parts?.any { part ->
+    val mimeType = part.inlineData?.mimeType ?: return@any false
+    listOf("audio/", "video/", "image/").any { mimeType.startsWith(it, ignoreCase = true) }
+  } == true
 
 /**
  * State shared across every context derived from a live run's root: the caller's [requestQueue] and
@@ -48,9 +62,81 @@ internal class LiveRun(
   /** The audio the model has spoken since the last flush. See [inputRealtimeCache]. */
   val outputRealtimeCache = RealtimeCache()
 
+  /** Whether a live session of this run has claimed the caller's; see [claimCallersSession]. */
+  private val callersSessionClaimed = AtomicBoolean(false)
+
+  /**
+   * Claims the caller's session for the live session about to open: true for the run's first, which
+   * may resume it with the caller's resumption handle, and false for any later one, which starts a
+   * new session.
+   */
+  fun claimCallersSession(): Boolean = callersSessionClaimed.compareAndSet(false, true)
+
+  /** The final answers of stopped streams, by the path of the live node that is to emit them. */
+  private val deferredFinalAnswers = AtomicReference(emptyMap<String, List<Event>>())
+
+  /**
+   * Leaves [records], a live node turn's stopped streams' final answers, for the node at [nodePath]
+   * to emit after its round's held events, so each is stored after its first answer.
+   */
+  fun deferFinalAnswers(nodePath: String, records: List<Event>) {
+    deferredFinalAnswers.mutate { it + (nodePath to it[nodePath].orEmpty() + records) }
+  }
+
+  /** Takes the final answers [deferFinalAnswers] left for the node at [nodePath]. */
+  fun takeDeferredFinalAnswers(nodePath: String): List<Event> {
+    while (true) {
+      val deferred = deferredFinalAnswers.load()
+      val taken = deferred[nodePath] ?: return emptyList()
+      if (deferredFinalAnswers.compareAndSet(deferred, deferred - nodePath)) return taken
+    }
+  }
+
+  /**
+   * The ids of events with inline media that a live model connection produced, not yet stored, by
+   * the path of the live node whose turn produced them, or "" outside a node.
+   */
+  private val liveModelMedia = AtomicReference(emptyMap<String, Set<String>>())
+
+  /**
+   * Marks [event], which a live model connection produced for the node at [nodePath], if it carries
+   * inline media, so the runner keeps that media out of the session even when a workflow node
+   * relays the event.
+   */
+  fun markLiveModelMedia(nodePath: String?, event: Event) {
+    if (event.partial || !event.hasInlineMedia()) return
+    val key = nodePath.orEmpty()
+    liveModelMedia.mutate { it + (key to it[key].orEmpty() + event.id) }
+  }
+
+  /**
+   * Forgets the marks left for the node at [nodePath], once its round has emitted all it will, so a
+   * mark on an event its round dropped does not stay; other nodes' marks stay.
+   */
+  fun forgetLiveModelMediaMarks(nodePath: String) {
+    liveModelMedia.mutate { it - nodePath }
+  }
+
+  /** Whether [markLiveModelMedia] marked [event], forgetting the mark. */
+  fun takeLiveModelMediaMark(event: Event): Boolean {
+    while (true) {
+      val marked = liveModelMedia.load()
+      val (key, ids) = marked.entries.firstOrNull { event.id in it.value } ?: return false
+      val rest = ids - event.id
+      val next = if (rest.isEmpty()) marked - key else marked + (key to rest)
+      if (liveModelMedia.compareAndSet(marked, next)) return true
+    }
+  }
+
   /** Whether [append] stores events; a run without a session service drops them. */
   val storesEvents: Boolean
     get() = sessionService != null
+
+  /** Returns the next request from [requestQueue] for [agent], one reader at a time. */
+  suspend fun receiveRequest(agent: String): LiveRequest? = requestQueue.receiveRequest(agent)
+
+  /** Fails, naming [agent], if another reader of [requestQueue] is already reading. */
+  suspend fun checkNoOtherReader(agent: String) = requestQueue.checkNoOtherReader(agent)
 
   /**
    * Appends [event] to the session, bounded by [LIVE_SESSION_TIMEOUT] so a hung session service

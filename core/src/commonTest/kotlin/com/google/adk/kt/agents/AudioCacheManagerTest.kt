@@ -31,8 +31,13 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 /** Covers the recording that `LiveRunConfig.saveLiveBlob` turns on. */
 @OptIn(ExperimentalLiveApi::class)
@@ -305,6 +310,30 @@ class AudioCacheManagerTest {
     assertFailsWith<CancellationException> {
       manager.flush(flushUserAudio = false, flushModelAudio = true)
     }
+  }
+
+  @Test
+  fun writeWithin_storeIgnoringCancellation_returnsWhatSavedByTheBound() = runBlocking {
+    // The user's recording saves first; the model's ignores cancellation and outlasts the bound.
+    val stuck =
+      SaveHookArtifactService(artifacts) {
+        if (it == 1) withContext(NonCancellable) { delay(5.seconds) }
+      }
+    val context =
+      testInvocationContext(agent = DummyAgent(name = "a"), artifactService = stuck).apply {
+        openLiveRun(LiveRequestQueue())
+      }
+    val manager = AudioCacheManager(context)
+    manager.cacheInput(pcm(1))
+    manager.cacheOutput(pcm(2))
+    val taken = manager.take(flushUserAudio = true, flushModelAudio = true)
+    val started = TimeSource.Monotonic.markNow()
+
+    val save = manager.writeWithin(taken, "test", timeout = 200.milliseconds)
+
+    assertTrue(save.timedOut)
+    assertEquals(listOf(Role.USER), save.saved.map { it.author })
+    assertTrue(started.elapsedNow() < 2.seconds, "the stuck save must not hold the caller")
   }
 
   @Test
