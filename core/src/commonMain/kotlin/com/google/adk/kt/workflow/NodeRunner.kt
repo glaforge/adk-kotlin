@@ -25,6 +25,7 @@ import com.google.adk.kt.agents.ChildRuns
 import com.google.adk.kt.agents.Context
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.agents.LlmAgent
+import com.google.adk.kt.agents.withoutLiveRun
 import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.events.Event
@@ -78,9 +79,10 @@ private constructor(
     overrideBranch: String? = null,
     overrideIsolationScope: String? = null,
     openInterrupts: Set<String> = emptySet(),
+    turnBased: Boolean = false,
   ) : this(
     node = node,
-    invocationContext = parent.invocationContext,
+    invocationContext = parent.invocationContext.let { if (turnBased) it.withoutLiveRun() else it },
     eventSink = parent.requireNodeState().eventSink,
     parent = parent,
     runId = runId,
@@ -477,8 +479,13 @@ private constructor(
      * Runs [node] at the top of the invocation, beside the root node that [root] ran, and returns
      * its context.
      */
-    suspend fun runAtTopLevel(node: Node, root: Context): Context =
-      runTopLevelHop(node, root.invocationContext, root.requireNodeState().eventSink, input = null)
+    suspend fun runAtTopLevel(node: Node, root: Context, turnBased: Boolean = false): Context =
+      runTopLevelHop(
+        node,
+        root.invocationContext.let { if (turnBased) it.withoutLiveRun() else it },
+        root.requireNodeState().eventSink,
+        input = null,
+      )
 
     /**
      * Runs [node] without a parent activation, under its ancestor agents' path, with a run ID from
