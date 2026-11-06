@@ -780,8 +780,9 @@ open class Context(
   /**
    * Runs [node] as a child activation and returns its [Context], replaying a completed or waiting
    * child on resume. If [node] requests a `transfer_to_agent` handoff, follows the transfer loop
-   * and returns the final agent's [Context]. Calls with the same run ID share one run, handoffs
-   * included.
+   * and returns the final agent's [Context], or, with [rejectsLiveTransfer], fails a live run's
+   * handoff, other than a single-turn agent's, instead. Calls with the same run ID share one run,
+   * handoffs included.
    */
   @ExperimentalWorkflowApi
   internal suspend fun runNodeForContext(
@@ -792,6 +793,7 @@ open class Context(
     useSubBranch: Boolean = false,
     overrideBranch: String? = null,
     overrideIsolationScope: String? = null,
+    rejectsLiveTransfer: Boolean = false,
   ): Context {
     // A dispatched child is not in the static graph that Workflow validates, so check it here.
     validateNodeName(node.name)
@@ -828,6 +830,7 @@ open class Context(
           overrideBranch,
           overrideIsolationScope,
         )
+      if (rejectsLiveTransfer) rejectLiveTransfer(node, first)
       val childContext =
         followTransfers(
           node,
@@ -890,6 +893,7 @@ open class Context(
           openInterrupts = openInterrupts,
           validateInput = true,
         )
+    rejectLiveTransfer(node, first)
     return followTransfers(
       node,
       first,
@@ -897,6 +901,25 @@ open class Context(
       useSubBranch,
       overrideBranch,
       overrideIsolationScope,
+    )
+  }
+
+  /**
+   * Fails a live run when the graph node [node], other than a single-turn agent, hands off in
+   * [hop], since a graph node's transfer target can't run live yet.
+   */
+  @OptIn(ExperimentalWorkflowApi::class)
+  private fun rejectLiveTransfer(node: Node, hop: Context) {
+    if (invocationContext.liveRun == null || hop.actions.transferToAgent == null) return
+    // A non-agent's transfer fails in the transfer loop instead.
+    if (node !is BaseAgent) return
+    // A single-turn node's target is followed, as ADK Python runs it inline.
+    if ((node as? LlmAgent)?.nodeMode(invocationContext) == AgentMode.SINGLE_TURN) return
+    val state = hop.requireNodeState()
+    if (state.failure != null || state.isPaused) return
+    // The target stays out of the message: the model chose it.
+    throw UnsupportedOperationException(
+      "Agent node '${node.name}' cannot transfer in a live run yet."
     )
   }
 

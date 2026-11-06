@@ -480,6 +480,8 @@ internal class LlmAgentTurn(
     if (context.isEndOfInvocation) return false
 
     val queue = liveRun().requestQueue
+    // Before connecting, so a second reader usually opens no session; the sender still claims it.
+    liveRun().checkNoOtherReader(agent.name)
     val request = prepareLiveSession(collector) ?: return false
     var attempt = 0
     while (true) {
@@ -874,7 +876,7 @@ internal class LlmAgentTurn(
           pendingRequest.load()?.let { pending -> if (!sendOrReplay(pending)) return@launch }
           pendingRequest.store(null)
           while (true) {
-            val liveRequest = queue.receiveRequest() ?: break
+            val liveRequest = liveRun().receiveRequest(agent.name) ?: break
             // Held until the write returns, so a cancellation in between re-sends it.
             val pending = PendingSend(liveRequest, persisted = false, screened = null)
             pendingRequest.store(pending)
