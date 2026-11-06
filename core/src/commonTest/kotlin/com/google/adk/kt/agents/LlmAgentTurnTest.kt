@@ -20,6 +20,7 @@ package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalAuthApi
 import com.google.adk.kt.annotations.ExperimentalLiveApi
+import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.apps.App
 import com.google.adk.kt.artifacts.ArtifactService
 import com.google.adk.kt.artifacts.InMemoryArtifactService
@@ -108,12 +109,15 @@ import com.google.genai.kotlin.GenAiApiException
 import kotlin.random.Random
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
@@ -981,6 +985,35 @@ class LlmAgentTurnTest {
       mapOf<String, Any?>("status" to "pending"),
       events.flatMap { it.functionResponses() }.single().response,
     )
+  }
+
+  @Test
+  fun runLive_anotherConnectionIsReadingTheRunsInput_failsWithoutTakingARequest() = runBlocking {
+    val model =
+      RecordingLiveModel(RecordingLiveConnection(listOf(turnComplete()), untilClosed = true))
+    val agent = LlmAgent(name = "LiveAgent", description = "Answers live.", model = model)
+    val queue = LiveRequestQueue()
+    val context = liveContextFor(agent, queue)
+    // Another live connection is already waiting on the run's input.
+    val other =
+      async(start = CoroutineStart.UNDISPATCHED) {
+        checkNotNull(context.liveRun).receiveRequest("other")
+      }
+    try {
+      val failure =
+        withTimeout(10.seconds) {
+          assertFailsWith<IllegalStateException> { agent.runLive(context).toList() }
+        }
+      queue.sendContent(userMessage("hello"))
+
+      assertThat(failure).hasMessageThat().contains("already reading its LiveRequestQueue")
+      assertThat(assertIs<ContentInput>(checkNotNull(other.await()).input).content.text())
+        .isEqualTo("hello")
+      // It fails before it connects, so it opens no model session.
+      assertThat(model.connectCalls).isEqualTo(0)
+    } finally {
+      other.cancel()
+    }
   }
 
   @Test
@@ -9088,6 +9121,32 @@ class LlmAgentTurnTest {
     agent.runLive(liveContextFor(agent, queue)).toList()
 
     assertEquals(1, model.connectCalls)
+  }
+
+  @OptIn(FrameworkInternalApi::class)
+  @Test
+  fun runLive_scopedContextOutsideANode_storesUserEventsWithoutAScope() = runBlocking {
+    // Only a workflow node scopes the user's turns, as only its node runner scopes the model's.
+    val sessionService = InMemorySessionService()
+    val key = SessionKey("app", "user", "scope")
+    val agent = liveAgent(RecordingLiveConnection(listOf(turnComplete())))
+    val queue = LiveRequestQueue()
+    queue.sendContent(userMessage("hi"))
+    queue.close()
+    val context =
+      InvocationContext(
+          agent = agent,
+          session = sessionService.createSession(key),
+          sessionService = sessionService,
+          frameworkData = ContextFrameworkData(isolationScope = "paused-task"),
+        )
+        .apply { openLiveRun(queue) }
+
+    agent.runLive(context).toList()
+
+    val userEvents =
+      checkNotNull(sessionService.getSession(key)).events.filter { it.author == Role.USER }
+    assertEquals(listOf<String?>(null), userEvents.map { it.isolationScope })
   }
 
   @Test

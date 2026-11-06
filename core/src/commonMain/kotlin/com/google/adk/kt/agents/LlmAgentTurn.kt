@@ -19,6 +19,7 @@
 package com.google.adk.kt.agents
 
 import com.google.adk.kt.annotations.ExperimentalLiveApi
+import com.google.adk.kt.annotations.ExperimentalWorkflowApi
 import com.google.adk.kt.annotations.FrameworkInternalApi
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.callbacks.runAfterModelCallbacksPipeline
@@ -480,6 +481,8 @@ internal class LlmAgentTurn(
     if (context.isEndOfInvocation) return false
 
     val queue = liveRun().requestQueue
+    // Before connecting, so a second reader usually opens no session; the sender still claims it.
+    liveRun().checkNoOtherReader(agent.name)
     val request = prepareLiveSession(collector) ?: return false
     var attempt = 0
     while (true) {
@@ -874,7 +877,7 @@ internal class LlmAgentTurn(
           pendingRequest.load()?.let { pending -> if (!sendOrReplay(pending)) return@launch }
           pendingRequest.store(null)
           while (true) {
-            val liveRequest = queue.receiveRequest() ?: break
+            val liveRequest = liveRun().receiveRequest(agent.name) ?: break
             // Held until the write returns, so a cancellation in between re-sends it.
             val pending = PendingSend(liveRequest, persisted = false, screened = null)
             pendingRequest.store(pending)
@@ -1307,45 +1310,57 @@ internal class LlmAgentTurn(
     if (!input.storesTurn) return false
     val liveRun = liveRun()
     if (!liveRun.storesEvents) return false
-    liveRun.append(
-      Event(
-        invocationId = context.invocationId,
-        author = Role.USER,
-        content = input.contentWithRole(),
-        actions = EventActions(stateDelta = liveRequest.stateDelta.toMutableMap()),
-      )
-    )
+    liveRun.append(userEvent(liveRequest.stateDelta, input.contentWithRole()))
     return true
+  }
+
+  /**
+   * A user event in the [nodeIsolationScope], so a live task node keeps the user's turns to itself.
+   */
+  private fun userEvent(stateDelta: Map<String, Any>, content: Content? = null): Event =
+    Event(
+      invocationId = context.invocationId,
+      author = Role.USER,
+      content = content,
+      actions = EventActions(stateDelta = stateDelta.toMutableMap()),
+      isolationScope = nodeIsolationScope(),
+    )
+
+  /** The path of the workflow node this turn runs in, whose node runner stores what it emits. */
+  @OptIn(FrameworkInternalApi::class, ExperimentalWorkflowApi::class)
+  private fun nodePath(): String? = context.frameworkData.nodeContext?.nodePath
+
+  /**
+   * The isolation scope of the workflow node this turn runs in, for the events it writes straight
+   * to the session, as the node runner scopes its other events; null outside a node.
+   */
+  @OptIn(FrameworkInternalApi::class)
+  private fun nodeIsolationScope(): String? {
+    val frameworkData = context.frameworkData
+    return frameworkData.isolationScope.takeIf { frameworkData.nodeContext != null }
   }
 
   /**
    * Records each streaming call's final [answers] once the run ended or handed over, for calls
    * whose pending or repeat answer reached the session, so a later run's history shows the stream
-   * ended. It writes straight to the session because the connection is closing and a failed or
-   * abandoned run has no collector. A failed append is logged rather than thrown, so it does not
-   * replace an exception unwinding the run.
+   * ended. Outside a workflow node it writes straight to the session because the connection is
+   * closing and a failed or abandoned run has no collector; a node, which may still hold the first
+   * answers, records them after those, or straight to the session if its round fails. A failed
+   * append is logged rather than thrown, so it does not replace an exception unwinding the run.
    */
   private suspend fun recordFinalAnswers(answers: List<Content>) {
     if (answers.isEmpty()) return
-    val answered =
-      context.session.events.flatMapTo(mutableSetOf()) { event ->
-        event.functionResponses().mapNotNull { it.id }
-      }
+    val nodePath = nodePath()
+    if (nodePath != null) {
+      liveRun().deferFinalAnswers(nodePath, answers.map(::finalAnswerRecord))
+      return
+    }
+    val answered = answeredCallIds(context.session.events)
     val owed = answers.filter { answer -> answer.parts.any { it.functionResponse?.id in answered } }
     if (owed.isEmpty()) return
     withContext(NonCancellable) {
       try {
-        for (answer in owed) {
-          val record =
-            createModelResponseEvent()
-              .copy(
-                content = answer,
-                // As the runner adds the run's metadata to each event it stores.
-                customMetadata =
-                  context.runConfig?.customMetadata.orEmpty() + (STREAM_FINAL_ANSWER_KEY to true),
-              )
-          liveRun().append(record)
-        }
+        for (answer in owed) liveRun().append(finalAnswerRecord(answer))
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -1354,17 +1369,21 @@ internal class LlmAgentTurn(
     }
   }
 
+  /** The event that records a stopped stream's final [answer]. */
+  private fun finalAnswerRecord(answer: Content): Event =
+    createModelResponseEvent()
+      .copy(
+        content = answer,
+        // As the runner adds the run's metadata to each event it stores.
+        customMetadata =
+          context.runConfig?.customMetadata.orEmpty() + (STREAM_FINAL_ANSWER_KEY to true),
+      )
+
   /** Records the request's state change on an event of its own. */
   private suspend fun persistStateDeltaOnly(liveRequest: LiveRequest) {
     val delta = liveRequest.stateDelta
     if (delta.isEmpty()) return
-    val event =
-      Event(
-        invocationId = context.invocationId,
-        author = Role.USER,
-        actions = EventActions(stateDelta = delta.toMutableMap()),
-      )
-    liveRun().append(event)
+    liveRun().append(userEvent(delta))
   }
 
   /** Saves a continuing callback's state and artifact writes on an event of their own. */
@@ -1519,13 +1538,10 @@ internal class LlmAgentTurn(
   /**
    * Saves the requested caches now, outside any connection, for a blocked turn, a close by either
    * side, a transfer, a completed step, a drop with no handle or an exhausted reconnect. It waits
-   * at most [RecordingSaves.SAVE_TIMEOUT], and skips the save when the store already timed out at
-   * this connection's end, so a stuck store holds the run for one timeout, not two, and costs the
-   * recording rather than the run; [where] names the moment in the log.
+   * at most [AudioCacheManager.SAVE_TIMEOUT], and skips the save when the store already timed out
+   * at this connection's end, so a stuck store holds the run for one timeout, not two, and costs
+   * the recording rather than the run; [where] names the moment in the log.
    */
-  // cache is shared with later connections but its caches are lock-guarded; taken is this save's
-  // own; saved is read while the job may still run and is safe because it is atomic.
-  @Suppress("UnsafeCoroutineCrossing")
   private suspend fun saveRecordingsNow(
     flushUserAudio: Boolean,
     flushModelAudio: Boolean,
@@ -1539,40 +1555,9 @@ internal class LlmAgentTurn(
       logger.error { "Dropped live audio at $where: the artifact store already timed out." }
       return emptyList()
     }
-    // The save runs detached, so a store that ignores cancellation cannot hold the run past the
-    // bound; each recording is published as it saves and read back after a bounded wait. A save
-    // past
-    // the bound still finishes detached -- its artifact lands in the store -- but its event is
-    // never
-    // read, so none is delivered after the run moved on. The scope is cancelled in the finally so a
-    // cancel during the wait does not leave the save running.
-    val saved = AtomicReference(emptyList<Event>())
-    val saveScope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
-    try {
-      val job = saveScope.launch {
-        try {
-          val acc = mutableListOf<Event>()
-          cache.write(taken) { event ->
-            acc += event
-            saved.store(acc.toList())
-          }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (e: Throwable) {
-          // Logged, not rethrown: an uncaught throw here would crash the process on Android.
-          logger.error { "Failed to save live audio at $where (${e::class.simpleName})." }
-        }
-      }
-      if (withTimeoutOrNull(RecordingSaves.SAVE_TIMEOUT) { job.join() } == null) {
-        storeTimedOut = true
-        logger.error {
-          "Dropped live audio still saving at $where after ${RecordingSaves.SAVE_TIMEOUT}."
-        }
-      }
-    } finally {
-      saveScope.cancel()
-    }
-    return saved.load()
+    val save = cache.writeWithin(taken, where)
+    if (save.timedOut) storeTimedOut = true
+    return save.saved
   }
 
   /**
@@ -1603,11 +1588,11 @@ internal class LlmAgentTurn(
 
   /**
    * Saves recordings off the receive loop, so a slow artifact store delays no other event; each is
-   * delivered once saved, in turn order. [finish] waits up to [SAVE_TIMEOUT], then leaves a
-   * still-running save to finish detached: its artifact still lands in the store, but its event is
-   * dropped, so nothing is delivered after the run moved on. A store that ignores cancellation can
-   * leave such detached saves running across reconnects until it returns; a cancellable one is
-   * cancelled when this connection's scope ends.
+   * delivered once saved, in turn order. [finish] waits up to [AudioCacheManager.SAVE_TIMEOUT],
+   * then leaves a still-running save to finish detached: its artifact still lands in the store, but
+   * its event is dropped, so nothing is delivered after the run moved on. A store that ignores
+   * cancellation can leave such detached saves running across reconnects until it returns; a
+   * cancellable one is cancelled when this connection's scope ends.
    */
   private class RecordingSaves(
     private val scope: CoroutineScope,
@@ -1638,20 +1623,7 @@ internal class LlmAgentTurn(
       val previous = jobs.lastOrNull()
       val saved = AtomicReference(emptyList<Event>())
       // Detached, so a stuck save never blocks the run.
-      val write = saveScope.launch {
-        try {
-          val acc = mutableListOf<Event>()
-          cache.write(taken) { event ->
-            acc += event
-            saved.store(acc.toList())
-          }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (e: Throwable) {
-          // Logged, not rethrown: an uncaught throw here would crash the process on Android.
-          logger.error { "Failed to save live audio (${e::class.simpleName})." }
-        }
-      }
+      val write = cache.launchSave(saveScope, taken, saved)
       jobs += scope.launch {
         // Wait for the save, unless [finish] cuts the wait short first.
         select {
@@ -1670,10 +1642,10 @@ internal class LlmAgentTurn(
       get() = scope.isActive
 
     /**
-     * Waits up to [SAVE_TIMEOUT] for the saves to finish and deliver in turn order. On timeout it
-     * stops waiting and returns false: each delivery then emits only what its save had already
-     * stored, and a save that ignores cancellation is left to finish detached, its later recordings
-     * dropped, so it cannot hold the run open.
+     * Waits up to [AudioCacheManager.SAVE_TIMEOUT] for the saves to finish and deliver in turn
+     * order. On timeout it stops waiting and returns false: each delivery then emits only what its
+     * save had already stored, and a save that ignores cancellation is left to finish detached, its
+     * later recordings dropped, so it cannot hold the run open.
      */
     suspend fun finish(): Boolean {
       val running = jobs.filter { it.isActive }
@@ -1681,22 +1653,19 @@ internal class LlmAgentTurn(
         saveScope.cancel()
         return true
       }
-      if (withTimeoutOrNull(SAVE_TIMEOUT) { running.joinAll() } != null) {
+      if (withTimeoutOrNull(AudioCacheManager.SAVE_TIMEOUT) { running.joinAll() } != null) {
         saveScope.cancel()
         return true
       }
-      logger.error { "Cut off live audio save(s) still running after $SAVE_TIMEOUT." }
+      logger.error {
+        "Cut off live audio save(s) still running after ${AudioCacheManager.SAVE_TIMEOUT}."
+      }
       // Release the delivery jobs to emit what was stored so far; they are bounded now, so join
       // them, then stop any lingering save (best effort; a non-cancellable one finishes detached).
       cutOff.complete(Unit)
       running.joinAll()
       saveScope.cancel()
       return false
-    }
-
-    companion object {
-      /** How long to wait for recordings still saving before moving on without them. */
-      val SAVE_TIMEOUT = 10.seconds
     }
   }
 
@@ -1995,6 +1964,7 @@ internal class LlmAgentTurn(
       invocationId = context.invocationId,
       author = agent.name,
       branch = context.branch,
+      isolationScope = nodeIsolationScope(),
     )
 
   /**
@@ -2425,6 +2395,11 @@ internal fun liveReconnectDelay(attempt: Int, random: Random = Random.Default): 
   val ceiling = BASE_RECONNECT_DELAY * (1 shl (attempt - 1))
   return random.nextLong(0, ceiling.inWholeMilliseconds + 1).milliseconds
 }
+
+/** The ids of the calls that [events] answer. */
+@JvmSynthetic
+internal fun answeredCallIds(events: List<Event>): Set<String> =
+  events.flatMapTo(mutableSetOf()) { event -> event.functionResponses().mapNotNull { it.id } }
 
 /**
  * Returns a copy of this request configured to resume [handle].
