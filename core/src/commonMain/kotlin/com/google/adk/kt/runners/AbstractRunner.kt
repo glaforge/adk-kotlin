@@ -29,6 +29,7 @@ import com.google.adk.kt.agents.ResumabilityConfig
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.boundedFlush
 import com.google.adk.kt.agents.findAgent
+import com.google.adk.kt.agents.hasInlineMedia
 import com.google.adk.kt.agents.openLiveRun
 import com.google.adk.kt.agents.runsAsTool
 import com.google.adk.kt.agents.signalsTaskCompleted
@@ -74,6 +75,7 @@ import com.google.adk.kt.workflow.ToolNode
 import com.google.adk.kt.workflow.Workflow
 import com.google.adk.kt.workflow.findUserMessageForInvocation
 import com.google.adk.kt.workflow.isValidNodeName
+import com.google.adk.kt.workflow.requireRunnableLive
 import com.google.adk.kt.workflow.traceWorkflowEntrypoint
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.jvm.JvmOverloads
@@ -308,9 +310,11 @@ abstract class AbstractRunner : Runner {
   }
 
   /**
-   * Runs the agent live as [Runner.runLive] describes. Flushes [sessionService] once per turn, when
+   * Runs the root live as [Runner.runLive] describes. Flushes [sessionService] once per turn, when
    * the turn completes or hands over to another agent or step, and when the run completes or fails;
-   * each flush is bounded, so a stuck session service fails the run instead of hanging it.
+   * each flush is bounded, so a stuck session service fails the run instead of hanging it. A node
+   * root's turn-based nodes complete no live turn, so their events are flushed at a transfer or at
+   * the end of the run.
    *
    * @throws SessionNotFoundException from the flow if the session does not exist and this runner
    *   does not create missing sessions.
@@ -325,11 +329,8 @@ abstract class AbstractRunner : Runner {
     // Captured here, as in runAsync: the cold flow may be collected on another thread later.
     val parentContext = currentTelemetryContext()
     return flow {
-        // A node-rooted runner has no live path yet, where ADK Python runs `_run_node_live`.
-        if (root !is BaseAgent) {
-          throw UnsupportedOperationException("A node-rooted runner cannot run live yet")
-        }
-        // No up-front live check: `Model.connect` or the agent's runLive refuses, as in Python.
+        // Fails, before anything connects, a graph with an agent node that can't run live yet.
+        if (root !is BaseAgent) requireRunnableLive(root)
         val session = getOrCreateSession(userId, sessionId)
         runThenFlush(flush = { sessionService.boundedFlush(session.key) }) {
           val context = createLiveInvocationContext(session, runConfig)
@@ -833,7 +834,8 @@ abstract class AbstractRunner : Runner {
                 content = beforeResult.value,
               ),
             )
-          store(context, earlyExitEvent, liveRun)
+          // An early answer is the runner's own, never a node's.
+          store(context, earlyExitEvent, liveRun, fromNodeRoot = false)
           emit(earlyExitEvent)
         }
         is CallbackChoice.Continue -> {
@@ -843,7 +845,7 @@ abstract class AbstractRunner : Runner {
           runRoot(context, isLiveCall = liveRun != null).collect { event ->
             // Persist the post-callback event so the session matches what the caller received.
             val finalEvent = processEventWithPluginCallbacks(context, event)
-            store(context, finalEvent, liveRun)
+            store(context, finalEvent, liveRun, fromNodeRoot = context.node != null)
             emit(finalEvent)
           }
         }
@@ -864,18 +866,25 @@ abstract class AbstractRunner : Runner {
     }
 
   /**
-   * Appends [event] to the session unless it is partial or a live run's event carries inline audio,
-   * video, or image (other inline data and `fileData` references from
-   * [com.google.adk.kt.agents.LiveRunConfig.saveLiveBlob] are still stored). [runAsync] flushes a
-   * final response; [runLive] flushes only an event that ends a turn ([endsLiveTurn]). A live run
-   * goes through [LiveRun.append] and [LiveRun.flush], which time out if the session service hangs.
+   * Appends a non-partial [event] to the session: [runAsync] flushes after each final response, and
+   * [runLive] only after an event that ends a turn ([endsLiveTurn]). A live run drops an event with
+   * inline audio, video or image from an agent root or a live model connection, while a node-rooted
+   * run ([fromNodeRoot]) stores its other events whole, as [runAsync] does; its append and flush
+   * time out if the session service hangs.
    */
-  private suspend fun store(context: InvocationContext, event: Event, liveRun: LiveRun?) {
+  private suspend fun store(
+    context: InvocationContext,
+    event: Event,
+    liveRun: LiveRun?,
+    fromNodeRoot: Boolean,
+  ) {
+    // Taken before the checks below, so a marked event whose media a plugin removed drops its mark.
+    val fromLiveModel = liveRun?.takeLiveModelMediaMark(event) == true
     // A partial event is superseded by its whole, so it is never stored, as in ADK Python.
     if (event.partial) return
     if (liveRun != null) {
-      // Inline media stays out of the session, but a turn it ends is still flushed.
-      if (!event.hasInlineMedia()) liveRun.append(event)
+      // A turn whose media stays out of the session is still flushed.
+      if (!event.hasInlineMedia() || (fromNodeRoot && !fromLiveModel)) liveRun.append(event)
       if (event.endsLiveTurn()) liveRun.flush()
     } else {
       appendAndFlushIfFinal(context, event)
@@ -902,13 +911,6 @@ abstract class AbstractRunner : Runner {
    */
   private fun Event.endsLiveTurn(): Boolean =
     turnComplete || actions.transferToAgent != null || signalsTaskCompleted()
-
-  /** Whether a part carries audio, video or image inline rather than as an artifact reference. */
-  private fun Event.hasInlineMedia(): Boolean =
-    content?.parts?.any { part ->
-      val mimeType = part.inlineData?.mimeType ?: return@any false
-      listOf("audio/", "video/", "image/").any { mimeType.startsWith(it, ignoreCase = true) }
-    } == true
 
   /**
    * Handles new user content by running plugins and appending events to the session.

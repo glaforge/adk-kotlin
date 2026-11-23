@@ -780,8 +780,9 @@ open class Context(
   /**
    * Runs [node] as a child activation and returns its [Context], replaying a completed or waiting
    * child on resume. If [node] requests a `transfer_to_agent` handoff, follows the transfer loop
-   * and returns the final agent's [Context]. Calls with the same run ID share one run, handoffs
-   * included.
+   * and returns the final agent's [Context], or, with [rejectsLiveTransfer], fails a live run's
+   * handoff, other than a single-turn agent's, instead. Calls with the same run ID share one run,
+   * handoffs included.
    */
   @ExperimentalWorkflowApi
   internal suspend fun runNodeForContext(
@@ -792,6 +793,7 @@ open class Context(
     useSubBranch: Boolean = false,
     overrideBranch: String? = null,
     overrideIsolationScope: String? = null,
+    rejectsLiveTransfer: Boolean = false,
   ): Context {
     // A dispatched child is not in the static graph that Workflow validates, so check it here.
     validateNodeName(node.name)
@@ -828,6 +830,7 @@ open class Context(
           overrideBranch,
           overrideIsolationScope,
         )
+      if (rejectsLiveTransfer) rejectLiveTransfer(node, first)
       val childContext =
         followTransfers(
           node,
@@ -890,6 +893,7 @@ open class Context(
           openInterrupts = openInterrupts,
           validateInput = true,
         )
+    rejectLiveTransfer(node, first)
     return followTransfers(
       node,
       first,
@@ -897,6 +901,25 @@ open class Context(
       useSubBranch,
       overrideBranch,
       overrideIsolationScope,
+    )
+  }
+
+  /**
+   * Fails a live run when the graph node [node], other than a single-turn agent, hands off in
+   * [hop], since a graph node's transfer target can't run live yet.
+   */
+  @OptIn(ExperimentalWorkflowApi::class)
+  private fun rejectLiveTransfer(node: Node, hop: Context) {
+    if (invocationContext.liveRun == null || hop.actions.transferToAgent == null) return
+    // A non-agent's transfer fails in the transfer loop instead.
+    if (node !is BaseAgent) return
+    // A single-turn node's target is followed, as ADK Python runs it inline.
+    if ((node as? LlmAgent)?.nodeMode(invocationContext) == AgentMode.SINGLE_TURN) return
+    val state = hop.requireNodeState()
+    if (state.failure != null || state.isPaused) return
+    // The target stays out of the message: the model chose it.
+    throw UnsupportedOperationException(
+      "Agent node '${node.name}' cannot transfer in a live run yet."
     )
   }
 
@@ -912,11 +935,19 @@ open class Context(
     useSubBranch: Boolean,
     overrideBranch: String?,
     overrideIsolationScope: String?,
-  ): Context =
-    followHandoffs(node, first, parent = this) { agent, parent ->
+  ): Context {
+    // A single-turn node's targets run turn-based, as ADK Python runs them inline in that turn.
+    val turnBased =
+      invocationContext.liveRun != null &&
+        (node as? LlmAgent)?.nodeMode(invocationContext) == AgentMode.SINGLE_TURN
+    return followHandoffs(node, first, parent = this) { agent, parent ->
       if (parent == null) {
         // The top-level run checks the name as the root loop does, so a dotted root may run.
-        NodeRunner.runAtTopLevel(agent, generateSequence(this) { it.parent }.last())
+        val root = generateSequence(this) { it.parent }.last()
+        // A hop from inside a turn-based target stays turn-based, though the root's run is live.
+        val inTurnBased =
+          invocationContext.liveRun == null && root.invocationContext.liveRun != null
+        NodeRunner.runAtTopLevel(agent, root, turnBased || inTurnBased)
       } else {
         validateNodeName(agent.name)
         parent.runDispatchedChild(
@@ -928,9 +959,11 @@ open class Context(
           useSubBranch = useSubBranch,
           overrideBranch = overrideBranch,
           overrideIsolationScope = overrideIsolationScope,
+          turnBased = turnBased,
         )
       }
     }
+  }
 
   /**
    * Runs the dispatched child [node] under this activation, or replays it when history shows it
@@ -945,6 +978,7 @@ open class Context(
     useSubBranch: Boolean,
     overrideBranch: String?,
     overrideIsolationScope: String?,
+    turnBased: Boolean = false,
   ): Context {
     val childKey = BranchPath.segment(node.name, id)
     val interception =
@@ -970,6 +1004,7 @@ open class Context(
       resumeInputs = interception.resumeInputs,
       openInterrupts = interception.interrupts,
       validateInput = false,
+      turnBased = turnBased,
     )
   }
 
@@ -989,6 +1024,7 @@ open class Context(
     resumeInputs: Map<String, Any?>,
     openInterrupts: Set<String> = emptySet(),
     validateInput: Boolean,
+    turnBased: Boolean = false,
   ): Context =
     NodeRunner(
         node = node,
@@ -999,6 +1035,7 @@ open class Context(
         useSubBranch = useSubBranch,
         overrideBranch = overrideBranch,
         openInterrupts = openInterrupts,
+        turnBased = turnBased,
         // A task agent works in a scope of its own unless the caller picks one.
         overrideIsolationScope =
           overrideIsolationScope
