@@ -1,5 +1,56 @@
 # Changelog
 
+## [1.7.0](https://github.com/google/adk-kotlin/compare/v1.6.0...v1.7.0) (2026-11-24)
+
+
+### Features
+
+* **auth:** add factories for API key schemes and credentials and OAuth2 access tokens ([f36845c](https://github.com/google/adk-kotlin/commit/f36845c86667c586a823ff8edde1113d6bcd9b06))
+* **bigquery:** offload binary and large text parts to Cloud Storage ([f1927c3](https://github.com/google/adk-kotlin/commit/f1927c30fa069532c33a9738e69a9dca9bb357ff))
+* fill in schema defaults for omitted properties ([6682a0a](https://github.com/google/adk-kotlin/commit/6682a0a682fd8a0ed691d36e9a3c0c63b046bbc9))
+* **runners:** add autoCreateSession and check sessions in the runner ([bb02e3d](https://github.com/google/adk-kotlin/commit/bb02e3d007556c8cd6af1d8811e13198dc96e445))
+* **tools:** add BuiltInCodeExecutionTool for Gemini's server-side code execution ([d1c5074](https://github.com/google/adk-kotlin/commit/d1c507404f73509ef5e014e23b8e10e53b08c3d8))
+* **tools:** add BuiltInCodeExecutionTool for Gemini's server-side code execution ([4d6d38a](https://github.com/google/adk-kotlin/commit/4d6d38a14fc171cd6660ec131950f5537d1fd30c))
+* **tools:** add BuiltInCodeExecutionTool for Gemini's server-side code execution ([c9959e9](https://github.com/google/adk-kotlin/commit/c9959e914a8f882d967f834c2b1594acea3f7613))
+* **workflow:** let a Java FunctionNode body run child nodes with InteropContextView.runNodeBlocking ([37c2eef](https://github.com/google/adk-kotlin/commit/37c2eefe36ccdf7961f3e7a4d2639d17f59264a4))
+* **workflow:** let a Java FunctionNode body send events with InteropContextView.emit ([ac59fad](https://github.com/google/adk-kotlin/commit/ac59fada7c00a87945abc373602ea73f5fb50221))
+* **workflow:** let Java pass retry exception types as Class ([5b94e6f](https://github.com/google/adk-kotlin/commit/5b94e6f478fc90d0c4308edb3d361d233c8257bc))
+* **workflow:** read numbers, booleans, chars and enums strictly in FunctionNode ports ([6f8f94b](https://github.com/google/adk-kotlin/commit/6f8f94ba43bba810184850ed96ab8e6b2b4904f4))
+
+
+### Bug Fixes
+
+* **a2a:** read a remote's error code as ADK Python does ([3a04be3](https://github.com/google/adk-kotlin/commit/3a04be31e0091206f013e985bd27717642498256))
+* **auth:** give typed credentials in free-form values a JSON form ([3d20a31](https://github.com/google/adk-kotlin/commit/3d20a31e77b8a8aa2004a6efc211d81527fe9068))
+* **auth:** leave credential secrets out of serialized output ([d6493be](https://github.com/google/adk-kotlin/commit/d6493bedbe69b1a045e901a430111eb92766e06b))
+* **auth:** leave sign-in secrets out of serialized events ([9c55ab5](https://github.com/google/adk-kotlin/commit/9c55ab50699aca287f5a9be14fdf3335088325bf))
+* **auth:** write the API key scheme location as "in" ([71a4542](https://github.com/google/adk-kotlin/commit/71a4542a4efac786bee084b94a46ccecdbe60a8d))
+* **core:** cap JSON nesting at 1,000 levels ([9c960db](https://github.com/google/adk-kotlin/commit/9c960db7d7a6ed6266dbe44c1033244e78948c61))
+* fail unknown-tool runs past ReflectAndRetryToolPlugin limits ([3ef6dd5](https://github.com/google/adk-kotlin/commit/3ef6dd5b9b94a048d2e1ce7dbed7205a18e1648b))
+* **firebase:** send the response schema and penalties to Firebase ([2c7ec9d](https://github.com/google/adk-kotlin/commit/2c7ec9dcfc91e43aed933f0a4c62460cb8eced39))
+* **models:** request v1beta for Gemini API clients using the default SDK version ([d9cf34b](https://github.com/google/adk-kotlin/commit/d9cf34b3aa182d252ddc5c5854c08ec5203a76fc))
+* **models:** wire a per-request v1beta into Gemini for clients on the SDK default version ([39691b9](https://github.com/google/adk-kotlin/commit/39691b9236579213e9da2b649dd5ec33703e2f50))
+* strip a code fence around structured model output ([655fcc7](https://github.com/google/adk-kotlin/commit/655fcc753b216bd7d4ee8a0d0c2a8088335084a9))
+* **telemetry:** open a workflow root's invoke_workflow span around the whole turn ([6aea6b2](https://github.com/google/adk-kotlin/commit/6aea6b2ab11dfbc649b29b3f288ef7837e8adfff))
+* **telemetry:** record top_p as configured ([f86c4f1](https://github.com/google/adk-kotlin/commit/f86c4f168425c898e1cf983e145f85e4d19baa17))
+* **workflow:** fail a helper thread's InteropContextView.emit after its Java body returned ([e433b73](https://github.com/google/adk-kotlin/commit/e433b7369f24be069fd53f5377df39cf495de845))
+* **workflow:** keep a helper thread's runNodeBlocking child in the node's trace ([6a4a41b](https://github.com/google/adk-kotlin/commit/6a4a41b597c45365f102840301c9c9a9eeb1d5d5))
+* **workflow:** keep a node's message output a message after a resume ([d27dd7f](https://github.com/google/adk-kotlin/commit/d27dd7f6eec11d1bfe4e8bc0be10c668d0ea13ff))
+* **workflow:** read an enum port's name with or without JSON quotes ([b4f7f62](https://github.com/google/adk-kotlin/commit/b4f7f62f95394b429a3a2c590ed2991a289d0c03))
+
+
+### Reverts
+
+* Revert MCP SDK version update from 2.1.0 back to 2.0.0 ([f6b9c61](https://github.com/google/adk-kotlin/commit/f6b9c61dbeea9114990e93370e83b355df7a098d))
+
+
+### Documentation
+
+* **examples:** send the workflow samples' state and routes as events ([a8bf644](https://github.com/google/adk-kotlin/commit/a8bf644b8c53f979b6e8e2b1df23f8021945b97e))
+* **examples:** serve the workflow samples from the example servers ([01e0792](https://github.com/google/adk-kotlin/commit/01e0792f8dbd635ae64b5d8830411929794dfd0b))
+* **examples:** write two Java orchestrators as FunctionNodes ([b071efc](https://github.com/google/adk-kotlin/commit/b071efcf553b7f5d2f53dd662aad1b3b7e826573))
+* **workflow:** document which schema fields workflow checks read ([1980a05](https://github.com/google/adk-kotlin/commit/1980a05a0ef0b792fae147e4b370bba7520b4498))
+
 ## [1.6.0](https://github.com/google/adk-kotlin/compare/v1.5.0...v1.6.0) (2026-11-17)
 
 
